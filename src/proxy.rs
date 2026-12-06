@@ -148,6 +148,8 @@ pub struct PortWorker {
     pub shutdown_notify: Notify,
     pub user_verifier: RwLock<PasskeyVerifier>,
     pub user_ip_filter: RwLock<Arc<IpFilter>>,
+    pub blocked_ip_filter: RwLock<Option<Arc<IpFilter>>>,
+    pub paused: AtomicBool,
     pub assigned_server_id: RwLock<Option<String>>,
     pub assigned_api_key: RwLock<Option<String>>,
     pub server_policy_override: RwLock<Option<bool>>,
@@ -728,6 +730,11 @@ impl ProxyState {
                 server_git_hash: existing.as_ref().and_then(|s| s.server_git_hash.clone()),
                 auto_git_pull: existing.as_ref().and_then(|s| s.auto_git_pull),
                 metrics_enabled: existing.as_ref().and_then(|s| s.metrics_enabled),
+                paused: existing.as_ref().and_then(|s| s.paused),
+                blocked_user_ips: existing
+                    .as_ref()
+                    .map(|s| s.blocked_user_ips.clone())
+                    .unwrap_or_default(),
                 keys: keys_map,
             },
         );
@@ -1146,6 +1153,17 @@ async fn handle_incoming_tunnel(
         *worker.resolved_keys.write().unwrap() = server_cfg.get_resolved_keys();
         *worker.user_ip_filter.write().unwrap() =
             Arc::new(IpFilter::new(&server_cfg.allowed_user_cidrs)?);
+        let blocked_filter = if server_cfg.blocked_user_ips.is_empty() {
+            None
+        } else {
+            IpFilter::new(&server_cfg.blocked_user_ips)
+                .ok()
+                .map(Arc::new)
+        };
+        *worker.blocked_ip_filter.write().unwrap() = blocked_filter;
+        worker
+            .paused
+            .store(server_cfg.paused.unwrap_or(false), Ordering::Relaxed);
         *worker.assigned_server_id.write().unwrap() = Some(register.olp_server_id.clone());
         *worker.assigned_api_key.write().unwrap() = Some(register.olp_api_key.clone());
         *worker.server_policy_override.write().unwrap() = register.policy_override;
@@ -1366,6 +1384,8 @@ fn get_or_create_port_worker(state: &Arc<ProxyState>, port: u16) -> Result<Arc<P
         shutdown_notify: Notify::new(),
         user_verifier: RwLock::new(PasskeyVerifier::from_passkey("")),
         user_ip_filter: RwLock::new(default_user_filter),
+        blocked_ip_filter: RwLock::new(None),
+        paused: AtomicBool::new(false),
         assigned_server_id: RwLock::new(None),
         assigned_api_key: RwLock::new(None),
         server_policy_override: RwLock::new(None),
@@ -1583,14 +1603,78 @@ async fn handle_public_http_request(
         return Ok(resp);
     }
 
-    // 2. Check CIDR IP filter for user HTTP connections
-    let ip_filter = worker.user_ip_filter.read().unwrap().clone();
-    if !ip_filter.is_allowed(&client_ip) {
+    // 1b. Refresh dynamic pause, allowlist, and temporary IP denylist from disk profile
+    {
+        let ids = {
+            let s_id = worker.assigned_server_id.read().unwrap().clone();
+            let a_key = worker.assigned_api_key.read().unwrap().clone();
+            match (s_id, a_key) {
+                (Some(s), Some(k)) => Some((s, k)),
+                _ => None,
+            }
+        };
+        if let Some((server_id, api_key)) = ids {
+            if let Ok(profile) = state.load_user_profile(&api_key) {
+                if let Some(fresh_srv) = profile.servers.get(&server_id) {
+                    worker
+                        .paused
+                        .store(fresh_srv.paused.unwrap_or(false), Ordering::Relaxed);
+                    if let Ok(new_filter) = IpFilter::new(&fresh_srv.allowed_user_cidrs) {
+                        *worker.user_ip_filter.write().unwrap() = Arc::new(new_filter);
+                    }
+                    let new_blocked = if fresh_srv.blocked_user_ips.is_empty() {
+                        None
+                    } else {
+                        IpFilter::new(&fresh_srv.blocked_user_ips)
+                            .ok()
+                            .map(Arc::new)
+                    };
+                    *worker.blocked_ip_filter.write().unwrap() = new_blocked;
+                }
+            }
+        }
+    }
+
+    // 1c. Reject all traffic if the server owner has temporarily paused this service
+    if worker.paused.load(Ordering::Relaxed) {
         warn!(
-            "[IP FILTER] Rejected user HTTP connection from {} on port {} (not in allowed_user_cidrs)",
+            "[PAUSED] Rejected request from {} on port {} (service temporarily paused)",
             client_ip, worker.port
         );
-        let err_json = r#"{"error":"forbidden: IP address not allowed by proxy filter"}"#;
+        let err_json = r#"{"error":"service paused: this OLP server has been temporarily paused by its owner"}"#;
+        log_event(StatusCode::SERVICE_UNAVAILABLE, err_json.len(), 0, "-", "-");
+        let mut resp = Response::new(full_body(err_json));
+        *resp.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
+        resp.headers_mut().insert(
+            hyper::header::ACCESS_CONTROL_ALLOW_ORIGIN,
+            hyper::header::HeaderValue::from_static("*"),
+        );
+        return Ok(resp);
+    }
+
+    // 2. Check CIDR IP filter (allowlist) and temporary IP denylist for user HTTP connections
+    let ip_filter = worker.user_ip_filter.read().unwrap().clone();
+    let blocked_filter = worker.blocked_ip_filter.read().unwrap().clone();
+    let is_ip_blocked = blocked_filter
+        .as_ref()
+        .map(|f| f.is_allowed(&client_ip))
+        .unwrap_or(false);
+    if !ip_filter.is_allowed(&client_ip) || is_ip_blocked {
+        warn!(
+            "[IP FILTER] Rejected user HTTP connection from {} on port {} ({})",
+            client_ip,
+            worker.port,
+            if is_ip_blocked {
+                "temporarily blocked in blocked_user_ips"
+            } else {
+                "not in allowed_user_cidrs"
+            }
+        );
+        let err_json = if is_ip_blocked {
+            r#"{"error":"forbidden: your IP address has been temporarily blocked by the server owner"}"#
+        } else {
+            r#"{"error":"forbidden: IP address not allowed by proxy filter"}"#
+        };
         log_event(StatusCode::FORBIDDEN, err_json.len(), 0, "-", "-");
         let mut resp = Response::new(full_body(err_json));
         *resp.status_mut() = StatusCode::FORBIDDEN;

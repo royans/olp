@@ -1805,7 +1805,9 @@ async fn test_dynamic_policy_reload_on_disk_update() {
 
     // Step 4: Dynamically toggle back to read_only = false on disk
     server.read_only = Some(false);
-    profile.servers.insert("srv_dyn".to_string(), server);
+    profile
+        .servers
+        .insert("srv_dyn".to_string(), server.clone());
     profile.save_atomic(&profile_path).unwrap();
 
     // Step 5: Next POST /api/pull is IMMEDIATELY allowed through again!
@@ -1826,6 +1828,82 @@ async fn test_dynamic_policy_reload_on_disk_update() {
     assert!(
         resp3.contains("200 OK"),
         "After UI flip back to Read-Write, /api/pull must be permitted again"
+    );
+
+    // Step 6: Dynamically pause the server on disk -> 503 Service Unavailable
+    server.paused = Some(true);
+    profile
+        .servers
+        .insert("srv_dyn".to_string(), server.clone());
+    profile.save_atomic(&profile_path).unwrap();
+
+    let mut tcp4 = tokio::net::TcpStream::connect("127.0.0.1:18650")
+        .await
+        .unwrap();
+    let req4 = format!(
+        "GET /api/tags HTTP/1.1\r\nHost: 127.0.0.1:18650\r\nAuthorization: {}\r\nConnection: close\r\n\r\n",
+        auth_header
+    );
+    tokio::io::AsyncWriteExt::write_all(&mut tcp4, req4.as_bytes())
+        .await
+        .unwrap();
+    let n4 = tokio::io::AsyncReadExt::read(&mut tcp4, &mut resp_buf)
+        .await
+        .unwrap();
+    let resp4 = String::from_utf8_lossy(&resp_buf[..n4]);
+    assert!(
+        resp4.contains("503 Service Unavailable") && resp4.contains("service paused"),
+        "Paused server must return 503 Service Unavailable. Got: {}",
+        resp4
+    );
+
+    // Step 7: Unpause and add 127.0.0.1 to blocked_user_ips -> 403 Forbidden
+    server.paused = Some(false);
+    server.blocked_user_ips = vec!["127.0.0.1".to_string()];
+    profile
+        .servers
+        .insert("srv_dyn".to_string(), server.clone());
+    profile.save_atomic(&profile_path).unwrap();
+
+    let mut tcp5 = tokio::net::TcpStream::connect("127.0.0.1:18650")
+        .await
+        .unwrap();
+    tokio::io::AsyncWriteExt::write_all(&mut tcp5, req4.as_bytes())
+        .await
+        .unwrap();
+    let n5 = tokio::io::AsyncReadExt::read(&mut tcp5, &mut resp_buf)
+        .await
+        .unwrap();
+    let resp5 = String::from_utf8_lossy(&resp_buf[..n5]);
+    assert!(
+        resp5.contains("403 Forbidden") && resp5.contains("temporarily blocked"),
+        "Temporarily blocked IP must return 403 Forbidden. Got: {}",
+        resp5
+    );
+
+    // Step 8: Unblock 127.0.0.1 -> 200 OK restored
+    server.blocked_user_ips.clear();
+    profile.servers.insert("srv_dyn".to_string(), server);
+    profile.save_atomic(&profile_path).unwrap();
+
+    let mut tcp6 = tokio::net::TcpStream::connect("127.0.0.1:18650")
+        .await
+        .unwrap();
+    let req6 = format!(
+        "POST /api/pull HTTP/1.1\r\nHost: 127.0.0.1:18650\r\nAuthorization: {}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+        auth_header, pull_body.len(), pull_body
+    );
+    tokio::io::AsyncWriteExt::write_all(&mut tcp6, req6.as_bytes())
+        .await
+        .unwrap();
+    let n6 = tokio::io::AsyncReadExt::read(&mut tcp6, &mut resp_buf)
+        .await
+        .unwrap();
+    let resp6 = String::from_utf8_lossy(&resp_buf[..n6]);
+    assert!(
+        resp6.contains("200 OK"),
+        "After unblocking IP, requests must be permitted again. Got: {}",
+        resp6
     );
 
     let _ = std::fs::remove_file(&profile_path);

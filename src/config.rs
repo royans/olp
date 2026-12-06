@@ -175,6 +175,10 @@ pub struct UserServerConfig {
     pub auto_git_pull: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metrics_enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paused: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blocked_user_ips: Vec<String>,
     #[serde(default)]
     pub keys: HashMap<String, ScopedKeyConfig>,
 }
@@ -197,6 +201,8 @@ impl Default for UserServerConfig {
             server_git_hash: None,
             auto_git_pull: None,
             metrics_enabled: None,
+            paused: None,
+            blocked_user_ips: Vec::new(),
             keys: HashMap::new(),
         }
     }
@@ -1405,6 +1411,8 @@ mod tests {
                 server_git_hash: Some("4f1d8fd".to_string()),
                 auto_git_pull: Some(false),
                 metrics_enabled: Some(true),
+                paused: Some(false),
+                blocked_user_ips: vec!["198.51.100.5".to_string()],
                 keys: HashMap::new(),
             },
         );
