@@ -179,6 +179,8 @@ pub struct UserServerConfig {
     pub paused: Option<bool>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub blocked_user_ips: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub debug_until: Option<u64>,
     #[serde(default)]
     pub keys: HashMap<String, ScopedKeyConfig>,
 }
@@ -203,6 +205,7 @@ impl Default for UserServerConfig {
             metrics_enabled: None,
             paused: None,
             blocked_user_ips: Vec::new(),
+            debug_until: None,
             keys: HashMap::new(),
         }
     }
@@ -1413,6 +1416,7 @@ mod tests {
                 metrics_enabled: Some(true),
                 paused: Some(false),
                 blocked_user_ips: vec!["198.51.100.5".to_string()],
+                debug_until: None,
                 keys: HashMap::new(),
             },
         );

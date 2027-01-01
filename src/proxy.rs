@@ -150,6 +150,7 @@ pub struct PortWorker {
     pub user_ip_filter: RwLock<Arc<IpFilter>>,
     pub blocked_ip_filter: RwLock<Option<Arc<IpFilter>>>,
     pub paused: AtomicBool,
+    pub debug_until: AtomicU64,
     pub assigned_server_id: RwLock<Option<String>>,
     pub assigned_api_key: RwLock<Option<String>>,
     pub server_policy_override: RwLock<Option<bool>>,
@@ -424,22 +425,41 @@ pub fn extract_auth_scheme(headers: &hyper::HeaderMap) -> &'static str {
 /// and triggers a callback with byte count when complete or dropped without retaining body contents.
 pub struct LoggingBody<B> {
     inner: B,
-    on_complete: Option<Box<dyn FnOnce(usize) + Send + Sync + 'static>>,
+    on_complete: Option<Box<dyn FnOnce(usize, Vec<u8>) + Send + Sync + 'static>>,
     total_bytes: usize,
+    capture_limit: usize,
+    captured: Vec<u8>,
 }
 
 impl<B> LoggingBody<B> {
     pub fn new(inner: B, on_complete: impl FnOnce(usize) + Send + Sync + 'static) -> Self {
         Self {
             inner,
+            on_complete: Some(Box::new(move |n, _| on_complete(n))),
+            total_bytes: 0,
+            capture_limit: 0,
+            captured: Vec::new(),
+        }
+    }
+
+    pub fn new_with_capture(
+        inner: B,
+        capture_limit: usize,
+        on_complete: impl FnOnce(usize, Vec<u8>) + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            inner,
             on_complete: Some(Box::new(on_complete)),
             total_bytes: 0,
+            capture_limit,
+            captured: Vec::new(),
         }
     }
 
     fn finish(&mut self) {
         if let Some(cb) = self.on_complete.take() {
-            cb(self.total_bytes);
+            let captured = std::mem::take(&mut self.captured);
+            cb(self.total_bytes, captured);
         }
     }
 }
@@ -460,6 +480,11 @@ where
             std::task::Poll::Ready(Some(Ok(frame))) => {
                 if let Some(data) = frame.data_ref() {
                     this.total_bytes += data.len();
+                    if this.capture_limit > this.captured.len() {
+                        let remaining = this.capture_limit - this.captured.len();
+                        let take = remaining.min(data.len());
+                        this.captured.extend_from_slice(&data[..take]);
+                    }
                 }
                 std::task::Poll::Ready(Some(Ok(frame)))
             }
@@ -735,6 +760,7 @@ impl ProxyState {
                     .as_ref()
                     .map(|s| s.blocked_user_ips.clone())
                     .unwrap_or_default(),
+                debug_until: existing.as_ref().and_then(|s| s.debug_until),
                 keys: keys_map,
             },
         );
@@ -1164,6 +1190,9 @@ async fn handle_incoming_tunnel(
         worker
             .paused
             .store(server_cfg.paused.unwrap_or(false), Ordering::Relaxed);
+        worker
+            .debug_until
+            .store(server_cfg.debug_until.unwrap_or(0), Ordering::Relaxed);
         *worker.assigned_server_id.write().unwrap() = Some(register.olp_server_id.clone());
         *worker.assigned_api_key.write().unwrap() = Some(register.olp_api_key.clone());
         *worker.server_policy_override.write().unwrap() = register.policy_override;
@@ -1386,6 +1415,7 @@ fn get_or_create_port_worker(state: &Arc<ProxyState>, port: u16) -> Result<Arc<P
         user_ip_filter: RwLock::new(default_user_filter),
         blocked_ip_filter: RwLock::new(None),
         paused: AtomicBool::new(false),
+        debug_until: AtomicU64::new(0),
         assigned_server_id: RwLock::new(None),
         assigned_api_key: RwLock::new(None),
         server_policy_override: RwLock::new(None),
@@ -1619,6 +1649,9 @@ async fn handle_public_http_request(
                     worker
                         .paused
                         .store(fresh_srv.paused.unwrap_or(false), Ordering::Relaxed);
+                    worker
+                        .debug_until
+                        .store(fresh_srv.debug_until.unwrap_or(0), Ordering::Relaxed);
                     if let Ok(new_filter) = IpFilter::new(&fresh_srv.allowed_user_cidrs) {
                         *worker.user_ip_filter.write().unwrap() = Arc::new(new_filter);
                     }
@@ -2062,6 +2095,64 @@ async fn handle_public_http_request(
         parts.headers.insert("x-olp-key-label", label_val);
     }
 
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let active_server_id = worker.assigned_server_id.read().unwrap().clone();
+    let debug_until = worker.debug_until.load(Ordering::Relaxed);
+    let debug_active = !is_internal_olp_endpoint && debug_until > now_secs;
+    if debug_until > 0 && now_secs >= debug_until {
+        worker.debug_until.store(0, Ordering::Relaxed);
+        if let Some(ref sid) = active_server_id {
+            if crate::protocol::is_safe_identifier(sid) {
+                if let Ok(cfg_dir) = olp_config_dir() {
+                    if let Some(olp_home) = cfg_dir.parent() {
+                        let _ = std::fs::remove_file(
+                            olp_home.join("debug").join(format!("{}.jsonl", sid)),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    let debug_ctx = if debug_active {
+        parts
+            .headers
+            .insert("x-olp-debug", hyper::header::HeaderValue::from_static("1"));
+        let req_preview_len = body_bytes.len().min(32_768);
+        let req_body_preview = String::from_utf8_lossy(&body_bytes[..req_preview_len]).to_string();
+        let mut sanitized_headers = serde_json::Map::new();
+        for (k, v) in parts.headers.iter() {
+            let name = k.as_str().to_lowercase();
+            if matches!(
+                name.as_str(),
+                "authorization" | "cookie" | "x-api-key" | "api-key" | "x-auth-token"
+            ) {
+                continue;
+            }
+            if let Ok(val_str) = v.to_str() {
+                sanitized_headers.insert(name, serde_json::Value::String(val_str.to_string()));
+            }
+        }
+        Some((
+            active_server_id.clone().unwrap_or_else(|| "-".to_string()),
+            now_secs,
+            client_ip.to_string(),
+            method.to_string(),
+            uri.clone(),
+            model.clone(),
+            active_key_label.clone(),
+            req_size,
+            req_body_preview,
+            sanitized_headers,
+            start_time,
+        ))
+    } else {
+        None
+    };
+
     let forward_req = Request::from_parts(parts, full_body(body_bytes));
 
     match client_sender.send_request(forward_req).await {
@@ -2132,11 +2223,90 @@ async fn handle_public_http_request(
             let boxed_upstream = u_body.map_err(|e| e).boxed();
             let model_for_log = model.clone();
             let key_for_log = active_key_label.clone();
-            let logging_body = LoggingBody::new(boxed_upstream, move |resp_bytes| {
-                let _hold_permit_until_stream_finished = permit;
-                log_event(status, resp_bytes, req_size, &model_for_log, &key_for_log);
-            });
-            Ok(Response::from_parts(u_parts, logging_body.boxed()))
+            if let Some((
+                dbg_srv_id,
+                dbg_ts,
+                dbg_ip,
+                dbg_method,
+                dbg_uri,
+                dbg_model,
+                dbg_key,
+                dbg_req_bytes,
+                dbg_req_body,
+                dbg_headers,
+                dbg_start,
+            )) = debug_ctx
+            {
+                let logging_body = LoggingBody::new_with_capture(
+                    boxed_upstream,
+                    32_768,
+                    move |resp_bytes, captured_resp| {
+                        let _hold_permit_until_stream_finished = permit;
+                        log_event(status, resp_bytes, req_size, &model_for_log, &key_for_log);
+                        if crate::protocol::is_safe_identifier(&dbg_srv_id) {
+                            if let Ok(cfg_dir) = olp_config_dir() {
+                                if let Some(olp_home) = cfg_dir.parent() {
+                                    let dbg_dir = olp_home.join("debug");
+                                    let _ = std::fs::create_dir_all(&dbg_dir);
+                                    #[cfg(unix)]
+                                    {
+                                        use std::os::unix::fs::PermissionsExt;
+                                        let _ = std::fs::set_permissions(
+                                            &dbg_dir,
+                                            std::fs::Permissions::from_mode(0o700),
+                                        );
+                                    }
+                                    let dbg_path = dbg_dir.join(format!("{}.jsonl", dbg_srv_id));
+                                    let resp_preview =
+                                        String::from_utf8_lossy(&captured_resp).to_string();
+                                    let record = serde_json::json!({
+                                        "captured_at": dbg_ts,
+                                        "expires_at": dbg_ts + 300,
+                                        "server_id": dbg_srv_id,
+                                        "client_ip": dbg_ip,
+                                        "method": dbg_method,
+                                        "uri": dbg_uri,
+                                        "model": dbg_model,
+                                        "key_label": dbg_key,
+                                        "status": status.as_u16(),
+                                        "duration_ms": dbg_start.elapsed().as_millis() as u64,
+                                        "req_bytes": dbg_req_bytes,
+                                        "resp_bytes": resp_bytes,
+                                        "req_headers": dbg_headers,
+                                        "req_body": dbg_req_body,
+                                        "resp_body": resp_preview,
+                                    });
+                                    if let Ok(line) = serde_json::to_string(&record) {
+                                        if let Ok(mut f) = std::fs::OpenOptions::new()
+                                            .create(true)
+                                            .append(true)
+                                            .open(&dbg_path)
+                                        {
+                                            #[cfg(unix)]
+                                            {
+                                                use std::os::unix::fs::PermissionsExt;
+                                                let _ = std::fs::set_permissions(
+                                                    &dbg_path,
+                                                    std::fs::Permissions::from_mode(0o600),
+                                                );
+                                            }
+                                            use std::io::Write;
+                                            let _ = writeln!(f, "{}", line);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    },
+                );
+                Ok(Response::from_parts(u_parts, logging_body.boxed()))
+            } else {
+                let logging_body = LoggingBody::new(boxed_upstream, move |resp_bytes| {
+                    let _hold_permit_until_stream_finished = permit;
+                    log_event(status, resp_bytes, req_size, &model_for_log, &key_for_log);
+                });
+                Ok(Response::from_parts(u_parts, logging_body.boxed()))
+            }
         }
         Err(_) => {
             let err_json = r#"{"error":"upstream olp-server failed to respond"}"#;

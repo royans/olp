@@ -983,6 +983,12 @@ async fn forward_to_local_ollama(
         return Ok(resp);
     }
 
+    let is_debug_req = req
+        .headers()
+        .get("x-olp-debug")
+        .and_then(|h| h.to_str().ok())
+        == Some("1");
+
     let (mut parts, incoming_body) = req.into_parts();
 
     if let Ok(clean_uri) = Uri::builder().path_and_query(&path_and_query).build() {
@@ -992,6 +998,7 @@ async fn forward_to_local_ollama(
     parts.headers.remove(AUTHORIZATION);
     parts.headers.remove("x-olp-scope");
     parts.headers.remove("x-olp-key-label");
+    parts.headers.remove("x-olp-debug");
     let ollama_addr = &config.server.ollama_addr;
     if let Ok(host_val) = hyper::header::HeaderValue::from_str(ollama_addr) {
         parts.headers.insert(HOST, host_val);
@@ -1008,6 +1015,17 @@ async fn forward_to_local_ollama(
         };
 
         let mut final_bytes = body_bytes.clone();
+        if is_debug_req {
+            let preview_len = body_bytes.len().min(2048);
+            let preview = String::from_utf8_lossy(&body_bytes[..preview_len]);
+            info!(
+                "[DEBUG-LLM] {} {} bytes={} preview={}",
+                parts.method,
+                path_and_query,
+                body_bytes.len(),
+                preview
+            );
+        }
         if let Ok(mut json_val) = serde_json::from_slice::<serde_json::Value>(&body_bytes) {
             if let Some(obj) = json_val.as_object_mut() {
                 // Perform body normalization if in inference scope:
