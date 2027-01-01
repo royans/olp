@@ -141,6 +141,78 @@ pub fn build_public_tls_acceptor(config: &ProxyConfig) -> Result<Option<TlsAccep
     }
 }
 
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ActiveRequestInfo {
+    pub id: u64,
+    pub server_id: String,
+    pub client_ip: String,
+    pub method: String,
+    pub path: String,
+    pub model: String,
+    pub state: String,
+    pub started_at_ms: u64,
+    pub state_changed_at_ms: u64,
+    pub req_bytes: usize,
+    pub is_probe: bool,
+}
+
+fn now_epoch_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn sync_active_requests_file(server_id: &str, active: &HashMap<u64, ActiveRequestInfo>) {
+    if !crate::protocol::is_safe_identifier(server_id) {
+        return;
+    }
+    let Ok(cfg_dir) = olp_config_dir() else {
+        return;
+    };
+    let Some(olp_home) = cfg_dir.parent() else {
+        return;
+    };
+    let active_dir = olp_home.join("active");
+    if std::fs::create_dir_all(&active_dir).is_err() {
+        return;
+    }
+    let target = active_dir.join(format!("{}.json", server_id));
+    let mut items: Vec<&ActiveRequestInfo> = active.values().collect();
+    items.sort_by_key(|r| r.started_at_ms);
+    if let Ok(json) = serde_json::to_string(&items) {
+        let tmp = active_dir.join(format!("{}.json.tmp", server_id));
+        if std::fs::write(&tmp, json).is_ok() {
+            let _ = std::fs::rename(&tmp, &target);
+        }
+    }
+}
+
+struct ActiveRequestGuard {
+    worker: Arc<PortWorker>,
+    id: u64,
+    server_id: String,
+}
+
+impl ActiveRequestGuard {
+    fn set_state(&self, new_state: &str) {
+        let mut map = self.worker.active_requests.lock().unwrap();
+        if let Some(entry) = map.get_mut(&self.id) {
+            entry.state = new_state.to_string();
+            entry.state_changed_at_ms = now_epoch_ms();
+        }
+        sync_active_requests_file(&self.server_id, &map);
+    }
+}
+
+impl Drop for ActiveRequestGuard {
+    fn drop(&mut self) {
+        let mut map = self.worker.active_requests.lock().unwrap();
+        map.remove(&self.id);
+        sync_active_requests_file(&self.server_id, &map);
+    }
+}
+
 pub struct PortWorker {
     pub port: u16,
     pub active_mux: RwLock<Option<MuxHandle>>,
@@ -159,6 +231,8 @@ pub struct PortWorker {
     pub concurrency_semaphore: Arc<tokio::sync::Semaphore>,
     pub request_rate_limiter: Arc<crate::keys::RequestRateLimiter>,
     pub resolved_keys: RwLock<Vec<crate::config::ResolvedKey>>,
+    pub active_requests: std::sync::Mutex<HashMap<u64, ActiveRequestInfo>>,
+    pub next_request_id: AtomicU64,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -1426,6 +1500,8 @@ fn get_or_create_port_worker(state: &Arc<ProxyState>, port: u16) -> Result<Arc<P
             state.config.security.max_requests_per_min,
         )),
         resolved_keys: RwLock::new(Vec::new()),
+        active_requests: std::sync::Mutex::new(HashMap::new()),
+        next_request_id: AtomicU64::new(1),
     });
 
     guard.insert(port, worker.clone());
@@ -2185,10 +2261,46 @@ async fn handle_public_http_request(
     };
 
     let req_is_probe = crate::server::is_liveness_probe_request(clean_path, &body_bytes);
+    let active_guard = if !is_internal_olp_endpoint {
+        if let Some(ref sid) = active_server_id {
+            let req_id = worker.next_request_id.fetch_add(1, Ordering::Relaxed);
+            let ts_ms = now_epoch_ms();
+            let info = ActiveRequestInfo {
+                id: req_id,
+                server_id: sid.clone(),
+                client_ip: client_ip.to_string(),
+                method: method.to_string(),
+                path: clean_path.to_string(),
+                model: model.clone(),
+                state: "waiting".to_string(),
+                started_at_ms: ts_ms,
+                state_changed_at_ms: ts_ms,
+                req_bytes: req_size,
+                is_probe: req_is_probe,
+            };
+            {
+                let mut map = worker.active_requests.lock().unwrap();
+                map.insert(req_id, info);
+                sync_active_requests_file(sid, &map);
+            }
+            Some(ActiveRequestGuard {
+                worker: worker.clone(),
+                id: req_id,
+                server_id: sid.clone(),
+            })
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     let forward_req = Request::from_parts(parts, full_body(body_bytes));
 
     match client_sender.send_request(forward_req).await {
         Ok(upstream_resp) => {
+            if let Some(ref g) = active_guard {
+                g.set_state("streaming");
+            }
             let (mut u_parts, u_body) = upstream_resp.into_parts();
             let resp_is_probe = req_is_probe
                 || u_parts
@@ -2285,6 +2397,7 @@ async fn handle_public_http_request(
                     32_768,
                     move |resp_bytes, captured_resp| {
                         let _hold_permit_until_stream_finished = permit;
+                        let _hold_active_until_stream_finished = active_guard;
                         log_event_ext(
                             status,
                             resp_bytes,
@@ -2356,6 +2469,7 @@ async fn handle_public_http_request(
             } else {
                 let logging_body = LoggingBody::new(boxed_upstream, move |resp_bytes| {
                     let _hold_permit_until_stream_finished = permit;
+                    let _hold_active_until_stream_finished = active_guard;
                     log_event_ext(
                         status,
                         resp_bytes,
