@@ -497,11 +497,13 @@ pub fn extract_auth_scheme(headers: &hyper::HeaderMap) -> &'static str {
     "-"
 }
 
+type CaptureCallback = Box<dyn FnOnce(usize, Vec<u8>) + Send + Sync + 'static>;
+
 /// Streaming body wrapper that passes chunks in real-time, counts total bytes,
 /// and triggers a callback with byte count when complete or dropped without retaining body contents.
 pub struct LoggingBody<B> {
     inner: B,
-    on_complete: Option<Box<dyn FnOnce(usize, Vec<u8>) + Send + Sync + 'static>>,
+    on_complete: Option<CaptureCallback>,
     total_bytes: usize,
     capture_limit: usize,
     captured: Vec<u8>,
@@ -1683,16 +1685,6 @@ async fn handle_public_http_request(
                 line.push_str(" cache=hit");
             }
             access_logger.log(line);
-        }
-    };
-    let log_event = {
-        let log_event_ext = log_event_ext.clone();
-        move |status: StatusCode,
-              resp_bytes: usize,
-              req_size: usize,
-              model: &str,
-              key_label: &str| {
-            log_event_ext(status, resp_bytes, req_size, model, key_label, false, false);
         }
     };
     let log_event = {

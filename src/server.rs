@@ -1598,7 +1598,7 @@ async fn forward_to_local_ollama(
                 } else {
                     // allowed_models is empty: resolve 'default' alias or auto-map to active/default model
                     if let Some(active_model) =
-                        model_tracker.resolve_default_model(&default_model).await
+                        model_tracker.resolve_default_model(default_model).await
                     {
                         if let Some(model_entry) = obj.get_mut("model") {
                             let current_requested = model_entry.as_str().unwrap_or_default();

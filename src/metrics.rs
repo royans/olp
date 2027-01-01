@@ -280,7 +280,7 @@ impl MetricsCollector {
                         let expires_in_seconds = m
                             .get("expires_at")
                             .and_then(|e| e.as_str())
-                            .and_then(|date_str| chrono_approx_expires(date_str));
+                            .and_then(chrono_approx_expires);
 
                         loaded.push(OllamaLoadedModel {
                             name,
@@ -565,7 +565,7 @@ fn gather_amd_gpus_rocm_smi() -> Option<Vec<GpuStats>> {
         let index = k
             .trim_start_matches("card")
             .parse::<usize>()
-            .unwrap_or_else(|_| gpus.len());
+            .unwrap_or(gpus.len());
 
         let name = v
             .get("Card model")
