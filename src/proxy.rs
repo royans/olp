@@ -154,6 +154,8 @@ pub struct ActiveRequestInfo {
     pub state_changed_at_ms: u64,
     pub req_bytes: usize,
     pub is_probe: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub req_body: Option<String>,
 }
 
 fn now_epoch_ms() -> u64 {
@@ -2277,6 +2279,7 @@ async fn handle_public_http_request(
                 state_changed_at_ms: ts_ms,
                 req_bytes: req_size,
                 is_probe: req_is_probe,
+                req_body: debug_ctx.as_ref().map(|d| d.8.clone()),
             };
             {
                 let mut map = worker.active_requests.lock().unwrap();
