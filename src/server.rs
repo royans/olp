@@ -372,39 +372,60 @@ impl ActiveModelTracker {
         discovered
     }
 
+    /// Resolves the default model:
+    /// If `configured_default` is non-empty (and not "auto"/"default"), return it directly.
+    /// Otherwise return the largest model currently loaded in Ollama (or largest installed).
+    pub async fn resolve_default_model(&self, configured_default: &str) -> Option<String> {
+        let trimmed = configured_default.trim();
+        if !trimmed.is_empty()
+            && !trimmed.eq_ignore_ascii_case("auto")
+            && !trimmed.eq_ignore_ascii_case("default")
+        {
+            return Some(trimmed.to_string());
+        }
+        self.resolve_active_model().await
+    }
+
     async fn query_ollama_for_active_model(&self) -> Option<String> {
-        // 1. Try /api/ps (models loaded in VRAM)
+        fn pick_largest_model(models: &[serde_json::Value], prefer_vram: bool) -> Option<String> {
+            let mut best: Option<(u64, String)> = None;
+            for item in models {
+                let name = item
+                    .get("name")
+                    .or_else(|| item.get("model"))
+                    .and_then(|n| n.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let Some(name_str) = name else { continue };
+                let size_vram = item.get("size_vram").and_then(|v| v.as_u64()).unwrap_or(0);
+                let size = item.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
+                let score = if prefer_vram && size_vram > 0 {
+                    size_vram
+                } else {
+                    size
+                };
+                match &best {
+                    Some((best_score, _)) if score <= *best_score => {}
+                    _ => best = Some((score, name_str.to_string())),
+                }
+            }
+            best.map(|(_, n)| n)
+        }
+
+        // 1. Try /api/ps (models loaded in VRAM) - pick largest loaded model
         if let Ok(val) = query_ollama_json(&self.ollama_addr, "/api/ps").await {
             if let Some(models) = val.get("models").and_then(|m| m.as_array()) {
-                if let Some(first) = models.first() {
-                    if let Some(name) = first
-                        .get("name")
-                        .or_else(|| first.get("model"))
-                        .and_then(|n| n.as_str())
-                    {
-                        let trimmed = name.trim();
-                        if !trimmed.is_empty() {
-                            return Some(trimmed.to_string());
-                        }
-                    }
+                if let Some(largest) = pick_largest_model(models, true) {
+                    return Some(largest);
                 }
             }
         }
 
-        // 2. Fall back to /api/tags (installed models on disk)
+        // 2. Fall back to /api/tags (installed models on disk) - pick largest installed model
         if let Ok(val) = query_ollama_json(&self.ollama_addr, "/api/tags").await {
             if let Some(models) = val.get("models").and_then(|m| m.as_array()) {
-                if let Some(first) = models.first() {
-                    if let Some(name) = first
-                        .get("name")
-                        .or_else(|| first.get("model"))
-                        .and_then(|n| n.as_str())
-                    {
-                        let trimmed = name.trim();
-                        if !trimmed.is_empty() {
-                            return Some(trimmed.to_string());
-                        }
-                    }
+                if let Some(largest) = pick_largest_model(models, false) {
+                    return Some(largest);
                 }
             }
         }
@@ -1057,6 +1078,161 @@ async fn forward_to_local_ollama(
         }
     }
 
+    // Intercept internal olp default-model management endpoint (/api/olp/default-model)
+    if clean_path == "/api/olp/default-model" {
+        if req.method() == Method::GET || req.method() == Method::HEAD {
+            let cfg_guard = config_lock.read().await;
+            let configured = cfg_guard.server.default_model.clone();
+            let sid = cfg_guard.server.olp_server_id.clone();
+            let ollama_addr = cfg_guard.server.ollama_addr.clone();
+            drop(cfg_guard);
+
+            let resolved = model_tracker.resolve_default_model(&configured).await;
+            let mut loaded_models: Vec<serde_json::Value> = Vec::new();
+            if let Ok(ps_val) = query_ollama_json(&ollama_addr, "/api/ps").await {
+                if let Some(arr) = ps_val.get("models").and_then(|m| m.as_array()) {
+                    for item in arr {
+                        if let Some(name) = item
+                            .get("name")
+                            .or_else(|| item.get("model"))
+                            .and_then(|v| v.as_str())
+                        {
+                            loaded_models.push(serde_json::json!({
+                                "name": name,
+                                "size": item.get("size").and_then(|v| v.as_u64()).unwrap_or(0),
+                                "size_vram": item.get("size_vram").and_then(|v| v.as_u64()).unwrap_or(0),
+                            }));
+                        }
+                    }
+                }
+            }
+            let mut available_models: Vec<serde_json::Value> = Vec::new();
+            if let Ok(tags_val) = query_ollama_json(&ollama_addr, "/api/tags").await {
+                if let Some(arr) = tags_val.get("models").and_then(|m| m.as_array()) {
+                    for item in arr {
+                        if let Some(name) = item
+                            .get("name")
+                            .or_else(|| item.get("model"))
+                            .and_then(|v| v.as_str())
+                        {
+                            available_models.push(serde_json::json!({
+                                "name": name,
+                                "size": item.get("size").and_then(|v| v.as_u64()).unwrap_or(0),
+                            }));
+                        }
+                    }
+                }
+            }
+            let mode =
+                if configured.trim().is_empty() || configured.trim().eq_ignore_ascii_case("auto") {
+                    "auto_largest"
+                } else {
+                    "manual"
+                };
+            let body = serde_json::json!({
+                "status": "ok",
+                "server_id": sid,
+                "configured_default_model": configured,
+                "resolved_default_model": resolved,
+                "mode": mode,
+                "loaded_models": loaded_models,
+                "available_models": available_models,
+            });
+            let mut resp = Response::new(full_body(serde_json::to_string(&body).unwrap()));
+            *resp.status_mut() = StatusCode::OK;
+            resp.headers_mut().insert(
+                hyper::header::CONTENT_TYPE,
+                hyper::header::HeaderValue::from_static("application/json"),
+            );
+            return Ok(resp);
+        } else if req.method() == Method::POST || req.method() == Method::PUT {
+            let body_bytes = match req.into_body().collect().await {
+                Ok(c) => c.to_bytes(),
+                Err(e) => return Err(e),
+            };
+            let parse_res: Result<serde_json::Value, _> = serde_json::from_slice(&body_bytes);
+            let requested_model = parse_res.ok().and_then(|v| {
+                v.get("default_model")
+                    .and_then(|m| m.as_str())
+                    .map(|s| s.trim().to_string())
+            });
+            match requested_model {
+                Some(mut m) => {
+                    if m.eq_ignore_ascii_case("auto") {
+                        m.clear();
+                    }
+                    if m.eq_ignore_ascii_case("default") || m.eq_ignore_ascii_case("default:latest")
+                    {
+                        let body = serde_json::json!({
+                            "success": false,
+                            "error": "Default model cannot alias to 'default' itself"
+                        });
+                        let mut resp =
+                            Response::new(full_body(serde_json::to_string(&body).unwrap()));
+                        *resp.status_mut() = StatusCode::BAD_REQUEST;
+                        resp.headers_mut().insert(
+                            hyper::header::CONTENT_TYPE,
+                            hyper::header::HeaderValue::from_static("application/json"),
+                        );
+                        return Ok(resp);
+                    }
+                    let mut cfg_guard = config_lock.write().await;
+                    cfg_guard.server.default_model = m.clone();
+                    let sid = cfg_guard.server.olp_server_id.clone();
+                    probe_cache().record_state_change();
+                    let cfg_path = match std::env::var("OLP_CONFIG") {
+                        Ok(p) => std::path::PathBuf::from(p),
+                        Err(_) => match crate::config::olp_home_dir() {
+                            Ok(h) => h.join("server.toml"),
+                            Err(_) => std::path::PathBuf::from("server.toml"),
+                        },
+                    };
+                    let persisted = cfg_guard.save_to_path(&cfg_path).is_ok();
+                    drop(cfg_guard);
+
+                    let resolved = model_tracker.resolve_default_model(&m).await;
+                    let mode = if m.is_empty() {
+                        "auto_largest"
+                    } else {
+                        "manual"
+                    };
+                    info!(
+                        "[DEFAULT-MODEL] Updated default_model='{}' (resolved: {:?}, mode: {}, persisted: {})",
+                        m, resolved, mode, persisted
+                    );
+                    let body = serde_json::json!({
+                        "success": true,
+                        "server_id": sid,
+                        "configured_default_model": m,
+                        "resolved_default_model": resolved,
+                        "mode": mode,
+                        "persisted": persisted,
+                    });
+                    let mut resp = Response::new(full_body(serde_json::to_string(&body).unwrap()));
+                    *resp.status_mut() = StatusCode::OK;
+                    resp.headers_mut().insert(
+                        hyper::header::CONTENT_TYPE,
+                        hyper::header::HeaderValue::from_static("application/json"),
+                    );
+                    return Ok(resp);
+                }
+                None => {
+                    let body = serde_json::json!({
+                        "success": false,
+                        "error": "Missing 'default_model' string field"
+                    });
+                    let mut resp = Response::new(full_body(serde_json::to_string(&body).unwrap()));
+                    *resp.status_mut() = StatusCode::BAD_REQUEST;
+                    resp.headers_mut().insert(
+                        hyper::header::CONTENT_TYPE,
+                        hyper::header::HeaderValue::from_static("application/json"),
+                    );
+                    return Ok(resp);
+                }
+            }
+        }
+    }
+
     let config_snapshot = {
         let guard = config_lock.read().await;
         guard.clone()
@@ -1263,12 +1439,20 @@ async fn forward_to_local_ollama(
                 let allowed = &config.server.allowed_models;
                 let default_model = &config.server.default_model;
 
+                let is_default_alias = |m: &str| -> bool {
+                    let t = m.trim();
+                    t.eq_ignore_ascii_case("default")
+                        || t.eq_ignore_ascii_case("default:latest")
+                        || t.eq_ignore_ascii_case("olp/default")
+                };
+
                 if !allowed.is_empty() {
                     // Explicit allowed_models list
                     let req_model = obj.get("model").and_then(|v| v.as_str()).unwrap_or("");
-                    let is_allowed = allowed
-                        .iter()
-                        .any(|m| m == req_model || m == &format!("{}:latest", req_model));
+                    let is_allowed = !is_default_alias(req_model)
+                        && allowed
+                            .iter()
+                            .any(|m| m == req_model || m == &format!("{}:latest", req_model));
                     if !is_allowed {
                         let fallback = if !default_model.is_empty() {
                             default_model.clone()
@@ -1278,7 +1462,7 @@ async fn forward_to_local_ollama(
                             allowed[0].clone()
                         };
                         info!(
-                            "[Model-Filter] Disallowed model '{}' rewritten to fallback '{}' for {}",
+                            "[Model-Filter] Model '{}' rewritten to fallback '{}' for {}",
                             req_model, fallback, path_and_query
                         );
                         obj.insert("model".to_string(), serde_json::Value::String(fallback));
@@ -1286,9 +1470,10 @@ async fn forward_to_local_ollama(
 
                     if clean_path.starts_with("/api/show") {
                         let req_name = obj.get("name").and_then(|v| v.as_str()).unwrap_or("");
-                        let is_allowed_name = allowed
-                            .iter()
-                            .any(|m| m == req_name || m == &format!("{}:latest", req_name));
+                        let is_allowed_name = !is_default_alias(req_name)
+                            && allowed
+                                .iter()
+                                .any(|m| m == req_name || m == &format!("{}:latest", req_name));
                         if !is_allowed_name {
                             let fallback = if !default_model.is_empty() {
                                 default_model.clone()
@@ -1302,13 +1487,17 @@ async fn forward_to_local_ollama(
                         }
                     }
                 } else {
-                    // allowed_models is empty: auto-map to active loaded model if present
-                    if let Some(active_model) = model_tracker.resolve_active_model().await {
+                    // allowed_models is empty: resolve 'default' alias or auto-map to active/default model
+                    if let Some(active_model) =
+                        model_tracker.resolve_default_model(&default_model).await
+                    {
                         if let Some(model_entry) = obj.get_mut("model") {
                             let current_requested = model_entry.as_str().unwrap_or_default();
-                            if current_requested != active_model {
+                            if is_default_alias(current_requested)
+                                || current_requested != active_model
+                            {
                                 info!(
-                                    "[Auto-Model] Rewriting requested model '{}' -> active loaded model '{}' for {}",
+                                    "[Auto-Model] Rewriting requested model '{}' -> '{}' for {}",
                                     current_requested, active_model, path_and_query
                                 );
                                 *model_entry = serde_json::Value::String(active_model.clone());
@@ -1322,7 +1511,7 @@ async fn forward_to_local_ollama(
                             || clean_path.starts_with("/v1/embeddings")
                         {
                             info!(
-                                "[Auto-Model] Injecting active loaded model '{}' into request for {}",
+                                "[Auto-Model] Injecting default model '{}' into request for {}",
                                 active_model, path_and_query
                             );
                             obj.insert(
@@ -1334,7 +1523,7 @@ async fn forward_to_local_ollama(
                         if clean_path.starts_with("/api/show") {
                             if let Some(name_entry) = obj.get_mut("name") {
                                 let current_name = name_entry.as_str().unwrap_or_default();
-                                if current_name != active_model {
+                                if is_default_alias(current_name) || current_name != active_model {
                                     *name_entry = serde_json::Value::String(active_model.clone());
                                 }
                             }
@@ -1557,6 +1746,133 @@ async fn forward_to_local_ollama(
                         Ok(Response::from_parts(u_parts, full_body(b)))
                     }
                     Err(e) => Err(e),
+                }
+            } else if clean_path == "/api/tags" || clean_path == "/v1/models" {
+                if u_parts.status == StatusCode::OK {
+                    let mut buf = bytes::BytesMut::new();
+                    let mut body_stream = u_body;
+                    let mut stream_err = None;
+                    while let Some(frame_res) = body_stream.frame().await {
+                        match frame_res {
+                            Ok(frame) => {
+                                if let Some(data) = frame.data_ref() {
+                                    buf.extend_from_slice(data);
+                                }
+                            }
+                            Err(e) => {
+                                stream_err = Some(e);
+                                break;
+                            }
+                        }
+                    }
+                    if buf.is_empty() {
+                        if let Some(e) = stream_err {
+                            return Err(e);
+                        }
+                    }
+                    let resolved_default = model_tracker
+                        .resolve_default_model(&config_snapshot.server.default_model)
+                        .await;
+                    let mut b = buf.freeze();
+                    if let Ok(mut json_val) = serde_json::from_slice::<serde_json::Value>(&b) {
+                        if clean_path == "/api/tags" {
+                            if let Some(arr) =
+                                json_val.get_mut("models").and_then(|m| m.as_array_mut())
+                            {
+                                let has_default = arr.iter().any(|item| {
+                                    item.get("name").and_then(|v| v.as_str()) == Some("default")
+                                        || item.get("model").and_then(|v| v.as_str())
+                                            == Some("default")
+                                });
+                                if !has_default {
+                                    let template_item =
+                                        resolved_default.as_deref().and_then(|target| {
+                                            arr.iter()
+                                                .find(|item| {
+                                                    item.get("name").and_then(|v| v.as_str())
+                                                        == Some(target)
+                                                        || item
+                                                            .get("model")
+                                                            .and_then(|v| v.as_str())
+                                                            == Some(target)
+                                                })
+                                                .cloned()
+                                        });
+                                    let mut default_entry =
+                                        template_item.unwrap_or_else(|| serde_json::json!({}));
+                                    if let Some(obj) = default_entry.as_object_mut() {
+                                        obj.insert(
+                                            "name".to_string(),
+                                            serde_json::Value::String("default".to_string()),
+                                        );
+                                        obj.insert(
+                                            "model".to_string(),
+                                            serde_json::Value::String("default".to_string()),
+                                        );
+                                    }
+                                    arr.insert(0, default_entry);
+                                    if let Ok(new_bytes) = serde_json::to_vec(&json_val) {
+                                        b = Bytes::from(new_bytes);
+                                    }
+                                }
+                            }
+                        } else if clean_path == "/v1/models" {
+                            if let Some(arr) =
+                                json_val.get_mut("data").and_then(|m| m.as_array_mut())
+                            {
+                                let has_default = arr.iter().any(|item| {
+                                    item.get("id").and_then(|v| v.as_str()) == Some("default")
+                                });
+                                if !has_default {
+                                    let template_item =
+                                        resolved_default.as_deref().and_then(|target| {
+                                            arr.iter()
+                                                .find(|item| {
+                                                    item.get("id").and_then(|v| v.as_str())
+                                                        == Some(target)
+                                                })
+                                                .cloned()
+                                        });
+                                    let mut default_entry = template_item.unwrap_or_else(|| {
+                                        serde_json::json!({
+                                            "object": "model",
+                                            "created": 0,
+                                            "owned_by": "olp"
+                                        })
+                                    });
+                                    if let Some(obj) = default_entry.as_object_mut() {
+                                        obj.insert(
+                                            "id".to_string(),
+                                            serde_json::Value::String("default".to_string()),
+                                        );
+                                    }
+                                    arr.insert(0, default_entry);
+                                    if let Ok(new_bytes) = serde_json::to_vec(&json_val) {
+                                        b = Bytes::from(new_bytes);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(ref key) = cache_key {
+                        if probe_cache().is_caching_allowed() && stream_err.is_none() {
+                            let ct = u_parts
+                                .headers
+                                .get(hyper::header::CONTENT_TYPE)
+                                .and_then(|v| v.to_str().ok())
+                                .map(|s| s.to_string());
+                            probe_cache().put(key.clone(), u_parts.status, ct, b.clone());
+                        }
+                    }
+                    u_parts.headers.remove(hyper::header::TRANSFER_ENCODING);
+                    u_parts.headers.insert(
+                        hyper::header::CONTENT_LENGTH,
+                        hyper::header::HeaderValue::from(b.len()),
+                    );
+                    Ok(Response::from_parts(u_parts, full_body(b)))
+                } else {
+                    let boxed_body = u_body.map_err(|e| e).boxed();
+                    Ok(Response::from_parts(u_parts, boxed_body))
                 }
             } else if let Some(ref key) = cache_key {
                 if u_parts.status == StatusCode::OK && probe_cache().is_caching_allowed() {
