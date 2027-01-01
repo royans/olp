@@ -2022,32 +2022,35 @@ async fn handle_public_http_request(
         }
     }
 
-    // 8. Backend concurrency throttling (GPU VRAM / saturation protection)
-    let permit = match worker.concurrency_semaphore.clone().try_acquire_owned() {
-        Ok(p) => p,
-        Err(_) => {
-            warn!(
-                "[CONCURRENCY] Max active concurrent requests ({}) reached for worker port {}",
-                state.config.security.max_active_requests_per_server, worker.port
-            );
-            let err_json =
-                r#"{"error":"server busy: maximum concurrent requests reached for this backend"}"#;
-            log_event(
-                StatusCode::TOO_MANY_REQUESTS,
-                err_json.len(),
-                0,
-                "-",
-                &active_key_label,
-            );
-            let mut resp = Response::new(full_body(err_json));
-            *resp.status_mut() = StatusCode::TOO_MANY_REQUESTS;
-            resp.headers_mut()
-                .insert(RETRY_AFTER, hyper::header::HeaderValue::from_static("5"));
-            resp.headers_mut().insert(
-                hyper::header::ACCESS_CONTROL_ALLOW_ORIGIN,
-                hyper::header::HeaderValue::from_static("*"),
-            );
-            return Ok(resp);
+    // 8. Backend concurrency throttling (GPU VRAM / saturation protection; never block internal /api/olp/* control/UI calls)
+    let permit = if clean_path_early.starts_with("/api/olp/") {
+        None
+    } else {
+        match worker.concurrency_semaphore.clone().try_acquire_owned() {
+            Ok(p) => Some(p),
+            Err(_) => {
+                warn!(
+                    "[CONCURRENCY] Max active concurrent requests ({}) reached for worker port {}",
+                    state.config.security.max_active_requests_per_server, worker.port
+                );
+                let err_json = r#"{"error":"server busy: maximum concurrent requests reached for this backend"}"#;
+                log_event(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    err_json.len(),
+                    0,
+                    "-",
+                    &active_key_label,
+                );
+                let mut resp = Response::new(full_body(err_json));
+                *resp.status_mut() = StatusCode::TOO_MANY_REQUESTS;
+                resp.headers_mut()
+                    .insert(RETRY_AFTER, hyper::header::HeaderValue::from_static("5"));
+                resp.headers_mut().insert(
+                    hyper::header::ACCESS_CONTROL_ALLOW_ORIGIN,
+                    hyper::header::HeaderValue::from_static("*"),
+                );
+                return Ok(resp);
+            }
         }
     };
 
