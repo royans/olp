@@ -2035,14 +2035,14 @@ async fn handle_public_http_request(
                 );
                 let err_json = r#"{"error":"server busy: maximum concurrent requests reached for this backend"}"#;
                 log_event(
-                    StatusCode::TOO_MANY_REQUESTS,
+                    StatusCode::SERVICE_UNAVAILABLE,
                     err_json.len(),
                     0,
                     "-",
                     &active_key_label,
                 );
                 let mut resp = Response::new(full_body(err_json));
-                *resp.status_mut() = StatusCode::TOO_MANY_REQUESTS;
+                *resp.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
                 resp.headers_mut()
                     .insert(RETRY_AFTER, hyper::header::HeaderValue::from_static("5"));
                 resp.headers_mut().insert(

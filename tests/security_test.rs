@@ -2478,8 +2478,8 @@ async fn test_backend_concurrency_throttling_returns_429() {
     let resp2 = String::from_utf8_lossy(&buf2[..n2]);
 
     assert!(
-        resp2.contains("429 Too Many Requests"),
-        "Concurrent request must receive 429: {}",
+        resp2.contains("503 Service Unavailable"),
+        "Concurrent request must receive 503: {}",
         resp2
     );
     assert!(resp2.contains("server busy: maximum concurrent requests reached"));
