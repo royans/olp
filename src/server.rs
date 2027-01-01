@@ -338,6 +338,7 @@ type ModelCache = Arc<tokio::sync::RwLock<Option<(Option<String>, Instant)>>>;
 pub struct ActiveModelTracker {
     pub ollama_addr: String,
     cache: ModelCache,
+    ctx_aliases: Arc<tokio::sync::RwLock<std::collections::HashMap<(String, usize), String>>>,
     ttl: Duration,
 }
 
@@ -346,8 +347,87 @@ impl ActiveModelTracker {
         Self {
             ollama_addr,
             cache: Arc::new(tokio::sync::RwLock::new(None)),
+            ctx_aliases: Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new())),
             ttl: Duration::from_secs(3),
         }
+    }
+
+    /// Ensures a local Ollama alias model exists with `PARAMETER num_ctx <num_ctx>`
+    /// so `/v1/chat/completions` and `/v1/completions` (which ignore `options.num_ctx` in Ollama)
+    /// honor `max_num_ctx` automatically without manual `OLLAMA_CONTEXT_LENGTH` edits.
+    pub async fn ensure_ctx_alias(&self, base_model: &str, num_ctx: usize) -> Option<String> {
+        let base = base_model.trim();
+        if base.is_empty() || base.starts_with("olp-ctx-") {
+            return None;
+        }
+        let key = (base.to_string(), num_ctx);
+        {
+            let guard = self.ctx_aliases.read().await;
+            if let Some(existing) = guard.get(&key) {
+                return Some(existing.clone());
+            }
+        }
+
+        let sanitized: String = base
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '-'
+                }
+            })
+            .collect();
+        let alias = format!("olp-ctx-{}:{}", sanitized, num_ctx);
+        let payload = serde_json::json!({
+            "model": alias,
+            "from": base,
+            "parameters": { "num_ctx": num_ctx },
+            "stream": false
+        });
+
+        let connect_res = tokio::time::timeout(
+            Duration::from_millis(1200),
+            TcpStream::connect(&self.ollama_addr),
+        )
+        .await
+        .ok()?
+        .ok()?;
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(connect_res))
+            .await
+            .ok()?;
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/create")
+            .header(HOST, &self.ollama_addr)
+            .header(hyper::header::CONTENT_TYPE, "application/json")
+            .body(full_body(serde_json::to_string(&payload).ok()?))
+            .ok()?;
+
+        let resp = tokio::time::timeout(Duration::from_secs(10), sender.send_request(req))
+            .await
+            .ok()?
+            .ok()?;
+        if resp.status() != StatusCode::OK {
+            return None;
+        }
+        let body = resp.into_body().collect().await.ok()?.to_bytes();
+        let val: serde_json::Value = serde_json::from_slice(&body).ok()?;
+        if val.get("status").and_then(|s| s.as_str()) != Some("success") {
+            return None;
+        }
+
+        info!(
+            "[CONTEXT] Created/verified Ollama ctx alias '{}' -> '{}' (num_ctx={})",
+            alias, base, num_ctx
+        );
+        let mut guard = self.ctx_aliases.write().await;
+        guard.insert(key, alias.clone());
+        Some(alias)
     }
 
     /// Resolves the model to use:
@@ -1458,6 +1538,25 @@ async fn forward_to_local_ollama(
                             if let Some(p) = mct.as_i64() {
                                 if p == -1 || p > max_predict as i64 {
                                     *mct = serde_json::json!(max_predict);
+                                }
+                            }
+                        }
+
+                        // Ensure Ollama honors max_ctx on /v1/* via a zero-copy alias with PARAMETER num_ctx
+                        if max_ctx > 4096 {
+                            let cur_model = obj
+                                .get("model")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string();
+                            if !cur_model.is_empty() {
+                                if let Some(alias) =
+                                    model_tracker.ensure_ctx_alias(&cur_model, max_ctx).await
+                                {
+                                    obj.insert(
+                                        "model".to_string(),
+                                        serde_json::Value::String(alias),
+                                    );
                                 }
                             }
                         }
