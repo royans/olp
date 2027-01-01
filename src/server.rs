@@ -1541,25 +1541,6 @@ async fn forward_to_local_ollama(
                                 }
                             }
                         }
-
-                        // Ensure Ollama honors max_ctx on /v1/* via a zero-copy alias with PARAMETER num_ctx
-                        if max_ctx > 4096 {
-                            let cur_model = obj
-                                .get("model")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("")
-                                .to_string();
-                            if !cur_model.is_empty() {
-                                if let Some(alias) =
-                                    model_tracker.ensure_ctx_alias(&cur_model, max_ctx).await
-                                {
-                                    obj.insert(
-                                        "model".to_string(),
-                                        serde_json::Value::String(alias),
-                                    );
-                                }
-                            }
-                        }
                     }
                 }
 
@@ -1655,6 +1636,27 @@ async fn forward_to_local_ollama(
                                     *name_entry = serde_json::Value::String(active_model.clone());
                                 }
                             }
+                        }
+                    }
+                }
+
+                // Ensure Ollama honors max_ctx on /v1/* via a zero-copy alias with PARAMETER num_ctx
+                // (must run AFTER default/auto-model resolution so we alias the real target model)
+                if (clean_path.starts_with("/v1/chat/completions")
+                    || clean_path.starts_with("/v1/completions"))
+                    && config.server.max_num_ctx > 4096
+                {
+                    let cur_model = obj
+                        .get("model")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    if !cur_model.is_empty() {
+                        if let Some(alias) = model_tracker
+                            .ensure_ctx_alias(&cur_model, config.server.max_num_ctx)
+                            .await
+                        {
+                            obj.insert("model".to_string(), serde_json::Value::String(alias));
                         }
                     }
                 }
