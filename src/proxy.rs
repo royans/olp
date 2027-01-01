@@ -1617,6 +1617,16 @@ async fn handle_public_http_request(
             log_event_ext(status, resp_bytes, req_size, model, key_label, false, false);
         }
     };
+    let log_event = {
+        let log_event_ext = log_event_ext.clone();
+        move |status: StatusCode,
+              resp_bytes: usize,
+              req_size: usize,
+              model: &str,
+              key_label: &str| {
+            log_event_ext(status, resp_bytes, req_size, model, key_label, false, false);
+        }
+    };
 
     // 0. Reject CONNECT method immediately with 405 Method Not Allowed
     if method == Method::CONNECT {
@@ -2174,16 +2184,18 @@ async fn handle_public_http_request(
         None
     };
 
+    let req_is_probe = crate::server::is_liveness_probe_request(clean_path, &body_bytes);
     let forward_req = Request::from_parts(parts, full_body(body_bytes));
 
     match client_sender.send_request(forward_req).await {
         Ok(upstream_resp) => {
             let (mut u_parts, u_body) = upstream_resp.into_parts();
-            let resp_is_probe = u_parts
-                .headers
-                .remove("x-olp-probe")
-                .and_then(|v| v.to_str().ok().map(|s| s == "1"))
-                .unwrap_or(false);
+            let resp_is_probe = req_is_probe
+                || u_parts
+                    .headers
+                    .remove("x-olp-probe")
+                    .and_then(|v| v.to_str().ok().map(|s| s == "1"))
+                    .unwrap_or(false);
             let resp_cache_hit = u_parts
                 .headers
                 .remove("x-olp-cache")
