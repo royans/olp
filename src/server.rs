@@ -159,6 +159,7 @@ pub async fn run_single_tunnel_session(
     connector: &TlsConnector,
     shutdown_rx: &mut watch::Receiver<bool>,
 ) -> Result<()> {
+    probe_cache().record_state_change();
     info!(
         "Connecting to olp-proxy at {} (TLS 1.3)...",
         config.server.proxy_addr
@@ -527,6 +528,134 @@ fn find_start_server_script() -> Option<std::path::PathBuf> {
     None
 }
 
+const CACHE_COOLDOWN_AFTER_STATE_CHANGE: Duration = Duration::from_secs(120);
+const CACHE_ENTRY_TTL: Duration = Duration::from_secs(60);
+
+struct CachedHttpResponse {
+    status: StatusCode,
+    content_type: Option<String>,
+    body: Bytes,
+    cached_at: std::time::Instant,
+}
+
+struct ProbeCacheInner {
+    last_state_change: std::time::Instant,
+    entries: std::collections::HashMap<String, CachedHttpResponse>,
+}
+
+pub struct ProbeResponseCache {
+    inner: std::sync::Mutex<ProbeCacheInner>,
+}
+
+impl ProbeResponseCache {
+    fn new() -> Self {
+        Self {
+            inner: std::sync::Mutex::new(ProbeCacheInner {
+                last_state_change: std::time::Instant::now(),
+                entries: std::collections::HashMap::new(),
+            }),
+        }
+    }
+
+    pub fn record_state_change(&self) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.last_state_change = std::time::Instant::now();
+            guard.entries.clear();
+        }
+    }
+
+    pub fn is_caching_allowed(&self) -> bool {
+        if let Ok(guard) = self.inner.lock() {
+            guard.last_state_change.elapsed() >= CACHE_COOLDOWN_AFTER_STATE_CHANGE
+        } else {
+            false
+        }
+    }
+
+    fn get(&self, key: &str) -> Option<(StatusCode, Option<String>, Bytes)> {
+        let mut guard = self.inner.lock().ok()?;
+        if guard.last_state_change.elapsed() < CACHE_COOLDOWN_AFTER_STATE_CHANGE {
+            return None;
+        }
+        if let Some(entry) = guard.entries.get(key) {
+            if entry.cached_at.elapsed() < CACHE_ENTRY_TTL {
+                return Some((entry.status, entry.content_type.clone(), entry.body.clone()));
+            }
+        }
+        guard.entries.remove(key);
+        None
+    }
+
+    fn put(&self, key: String, status: StatusCode, content_type: Option<String>, body: Bytes) {
+        if status != StatusCode::OK || body.len() > 256 * 1024 {
+            return;
+        }
+        if let Ok(mut guard) = self.inner.lock() {
+            if guard.last_state_change.elapsed() < CACHE_COOLDOWN_AFTER_STATE_CHANGE {
+                return;
+            }
+            if guard.entries.len() >= 64 {
+                guard
+                    .entries
+                    .retain(|_, v| v.cached_at.elapsed() < CACHE_ENTRY_TTL);
+                if guard.entries.len() >= 64 {
+                    guard.entries.clear();
+                }
+            }
+            guard.entries.insert(
+                key,
+                CachedHttpResponse {
+                    status,
+                    content_type,
+                    body,
+                    cached_at: std::time::Instant::now(),
+                },
+            );
+        }
+    }
+}
+
+static PROBE_CACHE: std::sync::OnceLock<ProbeResponseCache> = std::sync::OnceLock::new();
+
+pub fn probe_cache() -> &'static ProbeResponseCache {
+    PROBE_CACHE.get_or_init(ProbeResponseCache::new)
+}
+
+/// Detects tiny 1-token non-streaming liveness/benchmark probes (e.g. "hi" with num_predict=1).
+pub fn is_liveness_probe_request(clean_path: &str, body_bytes: &[u8]) -> bool {
+    if !matches!(
+        clean_path,
+        "/api/chat" | "/api/generate" | "/v1/chat/completions" | "/v1/completions"
+    ) {
+        return false;
+    }
+    if body_bytes.is_empty() || body_bytes.len() > 512 {
+        return false;
+    }
+    let Ok(val) = serde_json::from_slice::<serde_json::Value>(body_bytes) else {
+        return false;
+    };
+    if val.get("stream").and_then(|v| v.as_bool()) == Some(true) {
+        return false;
+    }
+    let num_predict = val
+        .get("options")
+        .and_then(|o| o.get("num_predict"))
+        .and_then(|v| v.as_u64())
+        .or_else(|| val.get("max_tokens").and_then(|v| v.as_u64()))
+        .or_else(|| val.get("max_completion_tokens").and_then(|v| v.as_u64()));
+    num_predict == Some(1)
+}
+
+fn is_cacheable_metadata_request(method: &Method, clean_path: &str) -> bool {
+    (*method == Method::GET
+        && matches!(
+            clean_path,
+            "/api/tags" | "/api/ps" | "/v1/models" | "/api/version"
+        ))
+        || (*method == Method::POST && clean_path == "/api/show")
+}
+
 /// Checks whether an HTTP request path triggers LLM inference compute on the GPU.
 pub fn is_llm_inference_path(path: &str) -> bool {
     matches!(
@@ -581,11 +710,7 @@ async fn forward_to_local_ollama(
     // Only count active/total requests for operations that execute LLM compute on the GPU.
     // Internal olp telemetry, health checks, and metadata endpoints (e.g. /api/tags, /api/version)
     // are ignored so reported traffic counters strictly reflect queries hitting the GPU.
-    let _llm_guard = if is_llm_inference_path(clean_path) {
-        Some(RequestCounterGuard::new())
-    } else {
-        None
-    };
+    let mut _llm_guard: Option<RequestCounterGuard> = None;
 
     // Intercept internal olp metrics endpoint (/api/olp/metrics)
     if clean_path == "/api/olp/metrics" {
@@ -885,6 +1010,7 @@ async fn forward_to_local_ollama(
                 Some(n) if (512..=1_048_576).contains(&n) => {
                     let mut cfg_guard = config_lock.write().await;
                     cfg_guard.server.max_num_ctx = n;
+                    probe_cache().record_state_change();
                     let cfg_path = match std::env::var("OLP_CONFIG") {
                         Ok(p) => std::path::PathBuf::from(p),
                         Err(_) => match crate::config::olp_home_dir() {
@@ -1005,9 +1131,10 @@ async fn forward_to_local_ollama(
     }
 
     // Determine outgoing request body. For inference requests, normalize options, keep_alive, and model.
-    let outgoing_body: BoxHttpBody = if parts.method == Method::GET || parts.method == Method::HEAD
+    let (outgoing_bytes, _has_body): (Bytes, bool) = if parts.method == Method::GET
+        || parts.method == Method::HEAD
     {
-        full_body(Bytes::new())
+        (Bytes::new(), false)
     } else {
         let body_bytes = match incoming_body.collect().await {
             Ok(c) => c.to_bytes(),
@@ -1225,15 +1352,62 @@ async fn forward_to_local_ollama(
             hyper::header::CONTENT_LENGTH,
             hyper::header::HeaderValue::from(final_bytes.len()),
         );
-        full_body(final_bytes)
+        (final_bytes, true)
     };
 
-    let outgoing_req = Request::from_parts(parts, outgoing_body);
+    if crate::protocol::is_sensitive_ollama_op(&parts.method, clean_path) {
+        probe_cache().record_state_change();
+    }
+
+    let is_probe = is_liveness_probe_request(clean_path, &outgoing_bytes);
+    let is_cacheable_meta = is_cacheable_metadata_request(&parts.method, clean_path);
+    let cache_key = if is_probe || is_cacheable_meta {
+        Some(format!(
+            "{}:{}:{}",
+            parts.method,
+            path_and_query,
+            String::from_utf8_lossy(&outgoing_bytes)
+        ))
+    } else {
+        None
+    };
+
+    if let Some(ref key) = cache_key {
+        if let Some((cached_status, cached_ct, cached_body)) = probe_cache().get(key) {
+            let mut resp = Response::new(full_body(cached_body.clone()));
+            *resp.status_mut() = cached_status;
+            if let Some(ct) = cached_ct {
+                if let Ok(hv) = hyper::header::HeaderValue::from_str(&ct) {
+                    resp.headers_mut().insert(hyper::header::CONTENT_TYPE, hv);
+                }
+            }
+            resp.headers_mut().insert(
+                hyper::header::CONTENT_LENGTH,
+                hyper::header::HeaderValue::from(cached_body.len()),
+            );
+            resp.headers_mut().insert(
+                "x-olp-cache",
+                hyper::header::HeaderValue::from_static("hit"),
+            );
+            if is_probe {
+                resp.headers_mut()
+                    .insert("x-olp-probe", hyper::header::HeaderValue::from_static("1"));
+            }
+            return Ok(resp);
+        }
+    }
+
+    if !is_probe && is_llm_inference_path(clean_path) {
+        _llm_guard = Some(RequestCounterGuard::new());
+    }
+
+    let outgoing_req = Request::from_parts(parts, full_body(outgoing_bytes));
 
     let upstream_tcp =
         match tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(ollama_addr)).await {
             Ok(Ok(s)) => s,
             _ => {
+                probe_cache().record_state_change();
                 let msg = format!(
                     r#"{{"error":"local ollama service unreachable at {}"}}"#,
                     ollama_addr
@@ -1263,6 +1437,14 @@ async fn forward_to_local_ollama(
     match client_sender.send_request(outgoing_req).await {
         Ok(upstream_resp) => {
             let (mut u_parts, u_body) = upstream_resp.into_parts();
+            if u_parts.status.is_server_error() {
+                probe_cache().record_state_change();
+            }
+            if is_probe {
+                u_parts
+                    .headers
+                    .insert("x-olp-probe", hyper::header::HeaderValue::from_static("1"));
+            }
             // Check if discovery filtering or context clamping is required
             if (clean_path == "/api/tags" || clean_path == "/api/ps")
                 && !config.server.allowed_models.is_empty()
@@ -1357,6 +1539,16 @@ async fn forward_to_local_ollama(
                                 b = Bytes::from(s);
                             }
                         }
+                        if let Some(ref key) = cache_key {
+                            if u_parts.status == StatusCode::OK {
+                                let ct = u_parts
+                                    .headers
+                                    .get(hyper::header::CONTENT_TYPE)
+                                    .and_then(|v| v.to_str().ok())
+                                    .map(|s| s.to_string());
+                                probe_cache().put(key.clone(), u_parts.status, ct, b.clone());
+                            }
+                        }
                         u_parts.headers.remove(hyper::header::TRANSFER_ENCODING);
                         u_parts.headers.insert(
                             hyper::header::CONTENT_LENGTH,
@@ -1365,6 +1557,30 @@ async fn forward_to_local_ollama(
                         Ok(Response::from_parts(u_parts, full_body(b)))
                     }
                     Err(e) => Err(e),
+                }
+            } else if let Some(ref key) = cache_key {
+                if u_parts.status == StatusCode::OK && probe_cache().is_caching_allowed() {
+                    match u_body.collect().await {
+                        Ok(resp_bytes) => {
+                            let b = resp_bytes.to_bytes();
+                            let ct = u_parts
+                                .headers
+                                .get(hyper::header::CONTENT_TYPE)
+                                .and_then(|v| v.to_str().ok())
+                                .map(|s| s.to_string());
+                            probe_cache().put(key.clone(), u_parts.status, ct, b.clone());
+                            u_parts.headers.remove(hyper::header::TRANSFER_ENCODING);
+                            u_parts.headers.insert(
+                                hyper::header::CONTENT_LENGTH,
+                                hyper::header::HeaderValue::from(b.len()),
+                            );
+                            Ok(Response::from_parts(u_parts, full_body(b)))
+                        }
+                        Err(e) => Err(e),
+                    }
+                } else {
+                    let boxed_body = u_body.map_err(|e| e).boxed();
+                    Ok(Response::from_parts(u_parts, boxed_body))
                 }
             } else {
                 let boxed_body = u_body.map_err(|e| e).boxed();

@@ -1554,7 +1554,7 @@ async fn handle_public_http_request(
     let auth_scheme = extract_auth_scheme(req.headers());
 
     let access_logger = state.access_logger.clone();
-    let log_event = {
+    let log_event_ext = {
         let timestamp_str = timestamp_str.clone();
         let method = method.clone();
         let uri = uri.clone();
@@ -1570,7 +1570,9 @@ async fn handle_public_http_request(
               resp_bytes: usize,
               req_size: usize,
               model: &str,
-              key_label: &str| {
+              key_label: &str,
+              is_probe: bool,
+              cache_hit: bool| {
             // Ignore internal telemetry and maintenance operations (/api/olp/*)
             // from the traffic access log so logs focus on client requests and GPU queries.
             let clean_uri = uri.split('?').next().unwrap_or(&uri);
@@ -1579,7 +1581,7 @@ async fn handle_public_http_request(
             }
 
             let duration_ms = start_time.elapsed().as_millis();
-            let line = format!(
+            let mut line = format!(
                 r#"{ip} - {auth_scheme} [{timestamp}] "{method} {uri} {version}" {status} {resp_bytes} {duration_ms}ms key="{key_label}" model="{model}" req_bytes={req_bytes} server="{server_id}" port={port}"#,
                 ip = client_ip,
                 auth_scheme = auth_scheme,
@@ -1596,7 +1598,23 @@ async fn handle_public_http_request(
                 server_id = log_server_id,
                 port = log_port,
             );
+            if is_probe {
+                line.push_str(" probe=1");
+            }
+            if cache_hit {
+                line.push_str(" cache=hit");
+            }
             access_logger.log(line);
+        }
+    };
+    let log_event = {
+        let log_event_ext = log_event_ext.clone();
+        move |status: StatusCode,
+              resp_bytes: usize,
+              req_size: usize,
+              model: &str,
+              key_label: &str| {
+            log_event_ext(status, resp_bytes, req_size, model, key_label, false, false);
         }
     };
 
@@ -1791,8 +1809,11 @@ async fn handle_public_http_request(
     let active_key_label = matched_info.label.clone();
     state.rate_limiter.record_success(&client_ip);
 
-    // 5. Check authenticated request rate limiter
-    if !worker.request_rate_limiter.check_and_record(worker.port) {
+    // 5. Check authenticated request rate limiter (skip internal /api/olp/* config/telemetry probes)
+    let clean_path_early = uri.split('?').next().unwrap_or(&uri);
+    if !clean_path_early.starts_with("/api/olp/")
+        && !worker.request_rate_limiter.check_and_record(worker.port)
+    {
         warn!(
             "[RATE LIMIT] Request on port {} exceeded max_requests_per_min ({})",
             worker.port, state.config.security.max_requests_per_min
@@ -2158,6 +2179,16 @@ async fn handle_public_http_request(
     match client_sender.send_request(forward_req).await {
         Ok(upstream_resp) => {
             let (mut u_parts, u_body) = upstream_resp.into_parts();
+            let resp_is_probe = u_parts
+                .headers
+                .remove("x-olp-probe")
+                .and_then(|v| v.to_str().ok().map(|s| s == "1"))
+                .unwrap_or(false);
+            let resp_cache_hit = u_parts
+                .headers
+                .remove("x-olp-cache")
+                .and_then(|v| v.to_str().ok().map(|s| s == "hit"))
+                .unwrap_or(false);
             u_parts
                 .headers
                 .entry(hyper::header::ACCESS_CONTROL_ALLOW_ORIGIN)
@@ -2242,7 +2273,15 @@ async fn handle_public_http_request(
                     32_768,
                     move |resp_bytes, captured_resp| {
                         let _hold_permit_until_stream_finished = permit;
-                        log_event(status, resp_bytes, req_size, &model_for_log, &key_for_log);
+                        log_event_ext(
+                            status,
+                            resp_bytes,
+                            req_size,
+                            &model_for_log,
+                            &key_for_log,
+                            resp_is_probe,
+                            resp_cache_hit,
+                        );
                         if crate::protocol::is_safe_identifier(&dbg_srv_id) {
                             if let Ok(cfg_dir) = olp_config_dir() {
                                 if let Some(olp_home) = cfg_dir.parent() {
@@ -2275,6 +2314,8 @@ async fn handle_public_http_request(
                                         "req_headers": dbg_headers,
                                         "req_body": dbg_req_body,
                                         "resp_body": resp_preview,
+                                        "is_probe": resp_is_probe,
+                                        "cache_hit": resp_cache_hit,
                                     });
                                     if let Ok(line) = serde_json::to_string(&record) {
                                         if let Ok(mut f) = std::fs::OpenOptions::new()
@@ -2303,7 +2344,15 @@ async fn handle_public_http_request(
             } else {
                 let logging_body = LoggingBody::new(boxed_upstream, move |resp_bytes| {
                     let _hold_permit_until_stream_finished = permit;
-                    log_event(status, resp_bytes, req_size, &model_for_log, &key_for_log);
+                    log_event_ext(
+                        status,
+                        resp_bytes,
+                        req_size,
+                        &model_for_log,
+                        &key_for_log,
+                        resp_is_probe,
+                        resp_cache_hit,
+                    );
                 });
                 Ok(Response::from_parts(u_parts, logging_body.boxed()))
             }
