@@ -372,6 +372,35 @@ impl ActiveModelTracker {
         discovered
     }
 
+    /// Returns the loaded `context_length` from Ollama `/api/ps` for `model_name` if currently loaded.
+    pub async fn loaded_context_length(&self, model_name: &str) -> Option<usize> {
+        let val = query_ollama_json(&self.ollama_addr, "/api/ps").await.ok()?;
+        let models = val.get("models")?.as_array()?;
+        let target = model_name.trim();
+        for item in models {
+            let n1 = item
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            let n2 = item
+                .get("model")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            if n1 == target
+                || n2 == target
+                || n1 == format!("{}:latest", target)
+                || n2 == format!("{}:latest", target)
+            {
+                if let Some(ctx) = item.get("context_length").and_then(|v| v.as_u64()) {
+                    return Some(ctx as usize);
+                }
+            }
+        }
+        None
+    }
+
     /// Resolves the default model:
     /// If `configured_default` is non-empty (and not "auto"/"default"), return it directly.
     /// Otherwise return the largest model currently loaded in Ollama (or largest installed).
@@ -1587,6 +1616,90 @@ async fn forward_to_local_ollama(
     }
 
     if !is_probe && is_llm_inference_path(clean_path) {
+        if let Ok(req_json) = serde_json::from_slice::<serde_json::Value>(&outgoing_bytes) {
+            let mut total_chars: usize = 0;
+            if let Some(p) = req_json.get("prompt").and_then(|v| v.as_str()) {
+                total_chars += p.len();
+            }
+            if let Some(msgs) = req_json.get("messages").and_then(|v| v.as_array()) {
+                for m in msgs {
+                    if let Some(c) = m.get("content") {
+                        if let Some(s) = c.as_str() {
+                            total_chars += s.len();
+                        } else if let Some(arr) = c.as_array() {
+                            for part in arr {
+                                if let Some(t) = part.get("text").and_then(|v| v.as_str()) {
+                                    total_chars += t.len();
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let est_tokens = ((total_chars as f64) / 3.5).ceil() as usize;
+            let target_model = req_json
+                .get("model")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let max_ctx = config_snapshot.server.max_num_ctx;
+            let is_v1 = clean_path.starts_with("/v1/chat/completions")
+                || clean_path.starts_with("/v1/completions");
+            let effective_ctx = if is_v1 && est_tokens > 4096 && est_tokens <= max_ctx {
+                if !target_model.is_empty() {
+                    if let Some(loaded_ctx) =
+                        model_tracker.loaded_context_length(&target_model).await
+                    {
+                        loaded_ctx.min(max_ctx)
+                    } else {
+                        max_ctx
+                    }
+                } else {
+                    max_ctx
+                }
+            } else if is_v1 {
+                max_ctx
+            } else {
+                req_json
+                    .get("options")
+                    .and_then(|o| o.get("num_ctx"))
+                    .and_then(|v| v.as_u64())
+                    .map(|n| (n as usize).min(max_ctx))
+                    .unwrap_or(max_ctx)
+            };
+
+            if est_tokens > effective_ctx {
+                let hint = if is_v1 && effective_ctx < max_ctx {
+                    format!(
+                        " Ollama's /v1 endpoint ignores options.num_ctx and loaded '{}' with context_length={}. Set OLLAMA_CONTEXT_LENGTH={} on Ollama or use /api/chat with options.num_ctx.",
+                        target_model, effective_ctx, max_ctx
+                    )
+                } else {
+                    String::new()
+                };
+                warn!(
+                    "[CONTEXT] Rejecting oversized prompt (~{} tokens > effective {} tokens) for '{}' on {}",
+                    est_tokens, effective_ctx, target_model, clean_path
+                );
+                let err_body = serde_json::json!({
+                    "error": {
+                        "message": format!(
+                            "Prompt (~{} tokens) exceeds effective context window ({} tokens) for model '{}'.{}",
+                            est_tokens, effective_ctx, target_model, hint
+                        ),
+                        "type": "invalid_request_error",
+                        "code": "context_length_exceeded"
+                    }
+                });
+                let mut resp = Response::new(full_body(serde_json::to_string(&err_body).unwrap()));
+                *resp.status_mut() = StatusCode::BAD_REQUEST;
+                resp.headers_mut().insert(
+                    hyper::header::CONTENT_TYPE,
+                    hyper::header::HeaderValue::from_static("application/json"),
+                );
+                return Ok(resp);
+            }
+        }
         _llm_guard = Some(RequestCounterGuard::new());
     }
 
